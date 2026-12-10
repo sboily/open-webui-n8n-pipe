@@ -96,7 +96,7 @@ A JSON object containing the `response_field`:
 
 ### Streaming
 
-Set the Webhook node to *Respond: Streaming response*, enable streaming on the AI Agent node, and turn on the `stream_response` valve. The pipe reads n8n's newline-delimited JSON (`{"type": "item", "content": "..."}`) and shows tokens as they arrive; `{"type": "error"}` chunks are reported to the chat. Plain-text streams and classic JSON answers keep working with the valve enabled.
+Set the Webhook node to *Respond: Streaming response*, enable streaming on the AI Agent node, and turn on the `stream_response` valve. The pipe reads n8n's newline-delimited JSON (`{"type": "item", "content": "..."}`) and shows tokens as they arrive; `{"type": "error"}` chunks are reported to the chat. Classic JSON answers and plain-text answers keep working with the valve enabled; plain text is shown once complete. Background tasks (title, tags, follow-ups) also read the answer of a streaming workflow.
 
 ## Status messages and errors
 

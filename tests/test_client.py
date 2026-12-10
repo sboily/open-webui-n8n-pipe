@@ -188,33 +188,62 @@ async def collect(iterator) -> list[str]:
     return [chunk async for chunk in iterator]
 
 
-async def test_stream_yields_n8n_item_chunks():
-    body = ndjson(
-        json.dumps({"type": "begin", "metadata": {"nodeId": "1"}}),
-        json.dumps({"type": "item", "content": "Hel"}),
-        "",
-        json.dumps({"type": "item", "content": "lo"}),
-        json.dumps({"type": "unknown"}),
-        json.dumps({"type": "end"}),
-    )
-    n8n, events = make_client(
-        lambda request: httpx.Response(200, content=body, headers={"content-type": "text/plain"})
-    )
+# n8n sends its newline-delimited JSON stream as application/json (Webhook node, streaming mode)
+N8N_STREAM_HEADERS = {"content-type": "application/json; charset=utf-8"}
+STREAM_BODY = ndjson(
+    json.dumps({"type": "begin", "metadata": {"nodeId": "1"}}),
+    json.dumps({"type": "item", "content": "Hel"}),
+    "",
+    json.dumps({"type": "item", "content": "lo"}),
+    json.dumps({"type": "unknown"}),
+    json.dumps({"type": "end"}),
+)
+
+
+def stream_response(body: bytes, headers=None):
+    return lambda request: httpx.Response(200, content=body, headers=headers or N8N_STREAM_HEADERS)
+
+
+@pytest.mark.parametrize("content_type", ["application/json; charset=utf-8", "text/plain"])
+async def test_stream_yields_n8n_item_chunks_whatever_the_content_type(content_type):
+    n8n, events = make_client(stream_response(STREAM_BODY, {"content-type": content_type}))
     assert await collect(n8n.stream(PAYLOAD)) == ["Hel", "lo"]
     assert "Streaming response from n8n..." in events.descriptions
 
 
-async def test_stream_passes_plain_text_and_non_object_json_lines_through():
-    body = ndjson("plain text", "[1, 2]", "more")
-    n8n, _ = make_client(
-        lambda request: httpx.Response(200, content=body, headers={"content-type": "text/plain"})
-    )
-    assert await collect(n8n.stream(PAYLOAD)) == ["plain text", "[1, 2]", "more"]
+async def test_stream_passes_non_chunk_lines_of_an_n8n_stream_through():
+    body = ndjson(json.dumps({"type": "begin"}), "plain text", "[1, 2]")
+    n8n, _ = make_client(stream_response(body))
+    assert await collect(n8n.stream(PAYLOAD)) == ["plain text", "[1, 2]"]
 
 
-async def test_stream_falls_back_to_json_answer_when_workflow_does_not_stream():
-    n8n, _ = make_client(lambda request: json_response([{"output": "classic"}]))
+@pytest.mark.parametrize(
+    "response",
+    [
+        json_response([{"output": "classic"}]),
+        httpx.Response(200, content=b'{\n  "output": "classic"\n}', headers=N8N_STREAM_HEADERS),
+    ],
+)
+async def test_stream_falls_back_to_json_answer_when_workflow_does_not_stream(response):
+    n8n, events = make_client(lambda request: response)
     assert await collect(n8n.stream(PAYLOAD)) == ["classic"]
+    assert "Streaming response from n8n..." not in events.descriptions
+
+
+async def test_stream_returns_a_plain_text_answer_whole():
+    n8n, _ = make_client(stream_response(b"line 1\n\nline 2\n", {"content-type": "text/plain"}))
+    assert await collect(n8n.stream(PAYLOAD)) == ["line 1\n\nline 2"]
+
+
+async def test_stream_yields_nothing_for_an_empty_body():
+    n8n, _ = make_client(stream_response(b"", {"content-type": "text/plain"}))
+    assert await collect(n8n.stream(PAYLOAD)) == []
+
+
+async def test_stream_reports_an_unusable_json_answer():
+    n8n, _ = make_client(lambda request: json_response({"wrong": "field"}))
+    with pytest.raises(N8nPipeError, match="Response field 'output' not found"):
+        await collect(n8n.stream(PAYLOAD))
 
 
 async def test_stream_error_chunk_raises():
@@ -222,11 +251,22 @@ async def test_stream_error_chunk_raises():
         json.dumps({"type": "item", "content": "partial"}),
         json.dumps({"type": "error", "content": "boom"}),
     )
-    n8n, _ = make_client(
-        lambda request: httpx.Response(200, content=body, headers={"content-type": "text/plain"})
-    )
+    n8n, _ = make_client(stream_response(body))
     with pytest.raises(N8nPipeError, match="stream reported an error: boom"):
         await collect(n8n.stream(PAYLOAD))
+
+
+async def test_send_joins_the_chunks_of_a_streaming_workflow():
+    # Open-WebUI background tasks (title, tags) call the pipe without streaming
+    n8n, _ = make_client(stream_response(STREAM_BODY))
+    assert await n8n.send(PAYLOAD) == "Hello"
+
+
+async def test_send_reports_the_error_chunk_of_a_streaming_workflow():
+    body = ndjson(json.dumps({"type": "error", "content": "boom"}), "")
+    n8n, _ = make_client(stream_response(body))
+    with pytest.raises(N8nPipeError, match="stream reported an error: boom"):
+        await n8n.send(PAYLOAD)
 
 
 @pytest.mark.usefixtures("no_backoff")
