@@ -7,6 +7,9 @@ from n8n_pipe import Pipe
 from n8n_pipe.errors import N8nPipeError
 from tests.conftest import PNG_DATA_URL, Recorder, echo_recorder, install_transport, json_response
 
+# n8n sends its newline-delimited JSON stream as application/json (Webhook node, streaming mode)
+N8N_STREAM_HEADERS = {"content-type": "application/json; charset=utf-8"}
+
 
 def test_webhook_url_for_production_and_test_mode(pipe):
     assert pipe.get_webhook_url() == "http://n8n.test:5678/webhook/hook"
@@ -158,7 +161,7 @@ async def test_stream_mode_returns_an_async_iterator(pipe, body, events):
     ndjson = b'{"type":"item","content":"Hel"}\n{"type":"item","content":"lo"}\n'
     install_transport(
         pipe,
-        lambda request: httpx.Response(200, content=ndjson, headers={"content-type": "text/plain"}),
+        lambda request: httpx.Response(200, content=ndjson, headers=N8N_STREAM_HEADERS),
     )
 
     result = await pipe.pipe(body, None, events, "chat-1")
@@ -175,12 +178,22 @@ async def test_stream_mode_is_ignored_when_open_webui_does_not_stream(pipe, body
     assert await pipe.pipe(body, None, None, "chat-1") == "plain"
 
 
+async def test_background_task_reads_the_answer_of_a_streaming_workflow(pipe, body):
+    body["stream"] = False
+    ndjson = b'{"type":"item","content":"My "}\n{"type":"item","content":"title"}\n'
+    install_transport(
+        pipe,
+        lambda request: httpx.Response(200, content=ndjson, headers=N8N_STREAM_HEADERS),
+    )
+    assert await pipe.pipe(body, None, None, "chat-1", __task__="title_generation") == "My title"
+
+
 async def test_stream_failures_emit_an_error_status(pipe, body, events):
     pipe.valves.stream_response = True
     ndjson = b'{"type":"error","content":"agent crashed"}\n'
     install_transport(
         pipe,
-        lambda request: httpx.Response(200, content=ndjson, headers={"content-type": "text/plain"}),
+        lambda request: httpx.Response(200, content=ndjson, headers=N8N_STREAM_HEADERS),
     )
     result = await pipe.pipe(body, None, events, "chat-1")
     with pytest.raises(N8nPipeError, match="agent crashed"):

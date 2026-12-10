@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Streaming no longer fails with "n8n response is not valid JSON": n8n sends its newline-delimited JSON stream with `Content-Type: application/json`, so the format is now read from the body instead of the header (#12).
+- Background tasks (title, tags, follow-ups) work with a workflow in streaming mode: the `item` chunks are joined (#12).
+
+### Changed
+
+- With `stream_response` enabled, a plain-text answer is shown once complete, with its line breaks, instead of line by line without them.
+
 ## [0.4.0] - 2026-08-29
 
 ### Breaking changes

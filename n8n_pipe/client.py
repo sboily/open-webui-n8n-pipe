@@ -13,7 +13,6 @@ import httpx
 from .attachments import FilePart
 from .constants import (
     HTTP_ERROR_BODY_PREVIEW,
-    JSON_CONTENT_TYPE,
     RETRY_BACKOFF_BASE_SECONDS,
     RETRY_BACKOFF_MAX_SECONDS,
     RETRYABLE_STATUS_CODES,
@@ -27,6 +26,7 @@ from .valves import Valves
 logger = logging.getLogger(__name__)
 
 RETRYABLE_EXCEPTIONS = (httpx.ConnectError, httpx.RemoteProtocolError)
+STREAM_CHUNK_TYPES = frozenset(chunk_type.value for chunk_type in StreamChunkType)
 
 Operation = Callable[[], Awaitable[httpx.Response]]
 
@@ -71,23 +71,33 @@ class N8nClient:
     async def send(self, payload: Payload) -> str:
         """POST ``payload`` and return the text found in the configured response field."""
         response = await self._with_retry(lambda: self._await_with_heartbeat(self._post(payload)))
-        return self._extract_output(self._parse_json(response))
+        return self._decode_body(response.text)
 
     async def stream(self, payload: Payload) -> AsyncIterator[str]:
         """POST ``payload`` and yield the answer as it arrives.
 
-        Handles both the n8n newline-delimited JSON streaming format and a
-        classic JSON answer (workflow not configured for streaming).
+        The format is read from the body, never from the Content-Type: n8n sends
+        its newline-delimited JSON stream as ``application/json``. From the first
+        n8n chunk on, every line is handled as a chunk. Until then lines are
+        buffered and decoded at the end as a classic answer (workflow not
+        configured for streaming, possibly pretty-printed, or plain text).
         """
         response = await self._with_retry(lambda: self._open_stream(payload))
         try:
-            if response.headers.get("content-type", "").startswith(JSON_CONTENT_TYPE):
-                await response.aread()
-                yield self._extract_output(self._parse_json(response))
-                return
-            await self._status.info("status.streaming")
+            streaming = False
+            buffered: list[str] = []
             async for line in response.aiter_lines():
+                if not streaming:
+                    if not self._is_stream_chunk(line):
+                        buffered.append(line)
+                        continue
+                    streaming = True
+                    await self._status.info("status.streaming")
                 text = self._parse_stream_line(line)
+                if text:
+                    yield text
+            if not streaming:
+                text = self._decode_body("\n".join(buffered), allow_plain_text=True)
                 if text:
                     yield text
         finally:
@@ -170,11 +180,26 @@ class N8nClient:
             if not task.done():
                 task.cancel()
 
-    def _parse_json(self, response: httpx.Response) -> Any:
+    def _decode_body(self, text: str, allow_plain_text: bool = False) -> str:
+        """Turn a whole body into text: n8n stream, classic JSON answer or plain text."""
+        lines = text.splitlines()
+        if any(self._is_stream_chunk(line) for line in lines):
+            return "".join(self._parse_stream_line(line) or "" for line in lines)
         try:
-            return response.json()
-        except ValueError as error:
+            data = json.loads(text)
+        except json.JSONDecodeError as error:
+            if allow_plain_text:
+                return text
             raise N8nPipeError(self._t("error.invalid_json")) from error
+        return self._extract_output(data)
+
+    @staticmethod
+    def _is_stream_chunk(line: str) -> bool:
+        try:
+            chunk = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(chunk, dict) and chunk.get("type") in STREAM_CHUNK_TYPES
 
     def _extract_output(self, data: Any) -> str:
         # n8n "When Last Node Finishes / All Entries" wraps the answer in a list
